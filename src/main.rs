@@ -7,11 +7,13 @@ mod arch;
 mod limine_raw;
 mod mm;
 
+use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use arch::x86_64::qemu::qemu_exit;
 use arch::x86_64::serial::SerialWriter;
 use arch::x86_64::{interrupts, pic, pit, timer};
+use core::hint::black_box;
 use core::panic::PanicInfo;
 use limine_raw::{HhdmRequest, MemmapRequest};
 use mm::frame::{BumpFrameAllocator, FrameAllocator, PAGE_SIZE};
@@ -50,6 +52,226 @@ const TIMER_TEST_TICKS: u64 = 5;
 const TIMER_TEST_MAX_SPINS: u64 = 500_000_000;
 /// sleep_ok テストで眠る時間 (ms)。100 Hz なら 5 tick 以上進むはず
 const SLEEP_TEST_MS: u64 = 50;
+
+/// 解放と再利用のテスト (heap_free_ok)
+fn test_heap_free() {
+    // 1. 4 KiB の Box を確保 → drop で空きバイト数が元に戻る
+    let free_before = ALLOCATOR.free_bytes();
+    {
+        let big = Box::new([0xA5u8; 4096]);
+        black_box(&big);
+        if ALLOCATOR.free_bytes() >= free_before {
+            serial_println!("[ERROR] free_bytes did not decrease after Box allocation!");
+            qemu_exit(1);
+        }
+    }
+    let free_after = ALLOCATOR.free_bytes();
+    if free_after != free_before {
+        serial_println!(
+            "[ERROR] free_bytes not restored after drop: before={}, after={}",
+            free_before,
+            free_after
+        );
+        qemu_exit(1);
+    }
+
+    // 2. 4 KiB の Vec を 1000 回確保・解放 (合計 4 MB > ヒープ 1 MiB)。
+    //    解放領域が再利用されなければ枯渇して panic する。
+    const CHURN_ROUNDS: usize = 1000;
+    const CHURN_BYTES: usize = 4096;
+    for i in 0..CHURN_ROUNDS {
+        let mut v: Vec<u8> = Vec::with_capacity(CHURN_BYTES);
+        v.push(i as u8);
+        black_box(&v);
+    }
+    let free_churn = ALLOCATOR.free_bytes();
+    if free_churn != free_before {
+        serial_println!(
+            "[ERROR] free_bytes not restored after churn: before={}, after={}",
+            free_before,
+            free_churn
+        );
+        qemu_exit(1);
+    }
+
+    // 3. A, B を確保 → A を解放 → 同サイズの C は A と同じアドレスになる
+    let a = Box::new([1u8; 256]);
+    let b = Box::new([2u8; 256]);
+    let a_addr = &*a as *const [u8; 256] as usize;
+    black_box(&a);
+    black_box(&b);
+    drop(a);
+    let c = Box::new([3u8; 256]);
+    let c_addr = &*c as *const [u8; 256] as usize;
+    black_box(&c);
+    if c_addr != a_addr {
+        serial_println!(
+            "[ERROR] Freed block not reused: a={:#x}, c={:#x}",
+            a_addr,
+            c_addr
+        );
+        qemu_exit(1);
+    }
+    if b[0] != 2 || b[255] != 2 || c[0] != 3 || c[255] != 3 {
+        serial_println!("[ERROR] Block contents corrupted after reuse!");
+        qemu_exit(1);
+    }
+    drop(b);
+    drop(c);
+
+    let free_end = ALLOCATOR.free_bytes();
+    if free_end != free_before {
+        serial_println!(
+            "[ERROR] free_bytes not restored at end: before={}, after={}",
+            free_before,
+            free_end
+        );
+        qemu_exit(1);
+    }
+
+    serial_println!(
+        "[MM] Heap free after test: {} bytes in {} block(s)",
+        free_end,
+        ALLOCATOR.block_count()
+    );
+    serial_println!("[TEST] heap_free_ok");
+}
+
+/// 隣接ブロックの結合テスト (heap_coalesce_ok)
+///
+/// 3 KiB の領域を 1 回確保し、1 KiB × 3 のピース (A, B, C) として個別に解放する。
+/// これにより A, B, C が確実に連続アドレスになる。
+/// ※ GlobalAlloc の契約上は厳密でないが、このアロケータは解放時に layout からサイズを
+///   復元するだけなので成立する。テスト専用の手法。
+fn test_heap_coalesce() {
+    const PIECE: usize = 1024;
+    let piece_layout = match Layout::from_size_align(PIECE, 16) {
+        Ok(l) => l,
+        Err(_) => {
+            serial_println!("[ERROR] Invalid piece layout!");
+            qemu_exit(1);
+        }
+    };
+    let whole_layout = match Layout::from_size_align(PIECE * 3, 16) {
+        Ok(l) => l,
+        Err(_) => {
+            serial_println!("[ERROR] Invalid whole layout!");
+            qemu_exit(1);
+        }
+    };
+
+    let blocks_before = ALLOCATOR.block_count();
+    let bytes_before = ALLOCATOR.free_bytes();
+
+    // SAFETY: whole_layout のサイズは非ゼロ。戻り値の null は直後に検査する。
+    let base = unsafe { alloc(whole_layout) };
+    if base.is_null() {
+        serial_println!("[ERROR] Failed to allocate 3 KiB region!");
+        qemu_exit(1);
+    }
+    let base = black_box(base);
+    let base_addr = base as usize;
+
+    if ALLOCATOR.free_bytes() != bytes_before - PIECE * 3 {
+        serial_println!("[ERROR] free_bytes mismatch after 3 KiB allocation!");
+        qemu_exit(1);
+    }
+
+    // SAFETY: base から 3 KiB は直前に確保した有効な書き込み可能領域。
+    // ピース先頭の 16 バイトは解放時に ListNode で上書きされるため、オフセット 100 を使う。
+    unsafe {
+        base.add(100).write(0xA1);
+        base.add(PIECE + 100).write(0xB2);
+        base.add(PIECE * 2 + 100).write(0xC3);
+    }
+
+    // SAFETY: 3 つのピースはすべて base 領域内にあり、互いに重ならない。
+    let (a, b, c) = unsafe { (base, base.add(PIECE), base.add(PIECE * 2)) };
+
+    // 書き込んだパターンが保たれていること (ピース間の干渉がないこと)
+    // SAFETY: 上で書き込んだ有効な領域の読み出し。
+    let pattern_ok = unsafe {
+        a.add(100).read() == 0xA1
+            && b.add(100).read() == 0xB2
+            && c.add(100).read() == 0xC3
+    };
+    if !pattern_ok {
+        serial_println!("[ERROR] Piece contents corrupted before free!");
+        qemu_exit(1);
+    }
+
+    // A → C → B の順で解放 (中間を最後に解放して両側結合を発生させる)
+    // SAFETY: a, c は base 領域内の PIECE バイトで、まだ解放されておらず二重解放にならない。
+    unsafe {
+        dealloc(black_box(a), piece_layout);
+        dealloc(black_box(c), piece_layout);
+    }
+    let blocks_mid = ALLOCATOR.block_count();
+
+    // SAFETY: b は base 領域内の PIECE バイトで、まだ解放されていない。
+    unsafe {
+        dealloc(black_box(b), piece_layout);
+    }
+    let blocks_after_b = ALLOCATOR.block_count();
+
+    // B を戻すと A 側ブロックと C 側ブロックが 1 つにつながるため、ちょうど 1 減る
+    if blocks_after_b + 1 != blocks_mid {
+        serial_println!(
+            "[ERROR] Freeing the middle block did not merge both sides: mid={}, after={}",
+            blocks_mid,
+            blocks_after_b
+        );
+        qemu_exit(1);
+    }
+
+    // 全解放後は開始時と同じ状態に戻る
+    if blocks_after_b != blocks_before || ALLOCATOR.free_bytes() != bytes_before {
+        serial_println!(
+            "[ERROR] Heap not restored: blocks {} -> {}, bytes {} -> {}",
+            blocks_before,
+            blocks_after_b,
+            bytes_before,
+            ALLOCATOR.free_bytes()
+        );
+        qemu_exit(1);
+    }
+
+    // 3 ピース合計と同じサイズの単一ブロックを再確保できる。
+    // 結合されていなければ、元の領域より前に 3 KiB が収まる空きは存在しないため、
+    // 戻り値は元の領域より後ろになる。結合されていれば元の領域先頭 (以前) から確保される。
+    // SAFETY: whole_layout のサイズは非ゼロ。戻り値は直後に検査する。
+    let again = unsafe { alloc(whole_layout) };
+    if again.is_null() {
+        serial_println!("[ERROR] Failed to re-allocate merged 3 KiB block!");
+        qemu_exit(1);
+    }
+    let again = black_box(again);
+    if (again as usize) > base_addr {
+        serial_println!(
+            "[ERROR] Merged block not used: base={:#x}, again={:#x}",
+            base_addr,
+            again as usize
+        );
+        qemu_exit(1);
+    }
+    // SAFETY: again は直前に whole_layout で確保した領域で、二重解放ではない。
+    unsafe {
+        dealloc(again, whole_layout);
+    }
+
+    if ALLOCATOR.block_count() != blocks_before || ALLOCATOR.free_bytes() != bytes_before {
+        serial_println!("[ERROR] Heap not restored after final free!");
+        qemu_exit(1);
+    }
+
+    serial_println!(
+        "[MM] Coalesce: blocks before={}, mid={}, after={}",
+        blocks_before,
+        blocks_mid,
+        blocks_after_b
+    );
+    serial_println!("[TEST] heap_coalesce_ok");
+}
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
@@ -197,6 +419,12 @@ pub extern "C" fn _start() -> ! {
         }
     }
     serial_println!("[TEST] heap_1mib_ok");
+
+    // 解放と再利用のテスト
+    test_heap_free();
+
+    // 隣接ブロックの結合テスト
+    test_heap_coalesce();
 
     // Breakpoint 例外 (#BP) のテスト: int3 で例外を発生させ、ハンドラから復帰することを確認
     // SAFETY: int3 generates a software breakpoint exception handled by IDT vector 3.
