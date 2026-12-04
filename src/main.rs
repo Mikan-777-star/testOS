@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod arch;
 mod limine_raw;
 mod mm;
 
@@ -53,10 +54,10 @@ unsafe fn inb(port: u16) -> u8 {
     val
 }
 
-struct SerialWriter;
+pub struct SerialWriter;
 
 impl SerialWriter {
-    fn init() {
+    pub fn init() {
         // SAFETY: COM1 (0x3F8) の標準 UART レジスタ初期化
         unsafe {
             outb(0x3F8 + 1, 0x00);
@@ -68,7 +69,7 @@ impl SerialWriter {
         }
     }
 
-    fn write_byte(b: u8) {
+    pub fn write_byte(b: u8) {
         // SAFETY: COM1 送信バッファ空き確認後の 1 バイト送信
         unsafe {
             while (inb(0x3F8 + 5) & 0x20) == 0 {}
@@ -80,19 +81,27 @@ impl SerialWriter {
 impl Write for SerialWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for b in s.bytes() {
+            if b == b'\n' {
+                Self::write_byte(b'\r');
+            }
             Self::write_byte(b);
         }
         Ok(())
     }
 }
 
+#[macro_export]
 macro_rules! serial_println {
+    () => {
+        $crate::serial_println!("");
+    };
     ($($arg:tt)*) => {{
-        let _ = writeln!(SerialWriter, $($arg)*);
+        use core::fmt::Write;
+        let _ = writeln!($crate::SerialWriter, $($arg)*);
     }};
 }
 
-fn qemu_exit(code: u8) -> ! {
+pub fn qemu_exit(code: u8) -> ! {
     // SAFETY: QEMU isa-debug-exit I/O ポート (0xF4) への終了コード書き込み
     unsafe {
         outb(0xF4, code);
@@ -107,6 +116,10 @@ fn qemu_exit(code: u8) -> ! {
 pub extern "C" fn _start() -> ! {
     SerialWriter::init();
     serial_println!("\n[BOOT] Seiji All-Rust Kernel starting...");
+
+    arch::x86_64::gdt::init();
+    arch::x86_64::idt::init();
+
     // SAFETY: ブートローダがメモリ上で書き換えた値をコンパイラ最適化をバイパスして直接読み取る
     let rev_supported = unsafe { core::ptr::read_volatile(&raw const BASE_REVISION[2]) == 0 };
     if !rev_supported {
@@ -209,6 +222,13 @@ pub extern "C" fn _start() -> ! {
     }
 
     serial_println!("[TEST] heap_ok");
+
+    // Breakpoint 例外 (#BP) のテスト: int3 で例外を発生させ、ハンドラから復帰することを確認
+    // SAFETY: int3 generates a software breakpoint exception handled by IDT vector 3.
+    unsafe {
+        core::arch::asm!("int3");
+    }
+    serial_println!("[TEST] idt_ok");
 
     serial_println!("KERNEL_BOOT_OK");
     qemu_exit(0);

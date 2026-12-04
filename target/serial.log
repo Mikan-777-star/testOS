@@ -6,4 +6,6 @@
 [TEST] memmap_ok
 [MM] Initializing heap at virt 0xffff800000055000 (phys 0x55000, size 64 KiB)
 [TEST] heap_ok
+[EXCEPTION] Breakpoint at RIP: 0xffffffff8000154d
+[TEST] idt_ok
 KERNEL_BOOT_OK
