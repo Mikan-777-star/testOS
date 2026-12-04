@@ -1,4 +1,7 @@
 target/
-.git/
+iso_root/
+limine/
 *.iso
 *.elf
+*.bin
+.git/
