@@ -9,6 +9,7 @@ mod mm;
 
 use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 use arch::x86_64::qemu::qemu_exit;
 use arch::x86_64::serial::SerialWriter;
@@ -273,6 +274,215 @@ fn test_heap_coalesce() {
     serial_println!("[TEST] heap_coalesce_ok");
 }
 
+/// アライメントと境界のテスト (heap_align_ok)
+fn test_heap_align() {
+    let bytes_before = ALLOCATOR.free_bytes();
+    let blocks_before = ALLOCATOR.block_count();
+
+    // 1. 先頭に 16B のアンカーを置いて空き領域の開始アドレスをずらし、
+    //    64 / 256 / 4096B アライン要求で確実に前方隙間 (front_gap) を発生させる。
+    let anchor_layout = match Layout::from_size_align(16, 16) {
+        Ok(l) => l,
+        Err(_) => {
+            serial_println!("[ERROR] Invalid anchor layout!");
+            qemu_exit(1);
+        }
+    };
+    // SAFETY: anchor_layout はサイズ 16 の有効なレイアウト。null チェックを直後に行う。
+    let anchor = black_box(unsafe { alloc(anchor_layout) });
+    if anchor.is_null() {
+        serial_println!("[ERROR] Failed to allocate alignment anchor!");
+        qemu_exit(1);
+    }
+
+    for &align in &[64usize, 256, 4096] {
+        let layout = match Layout::from_size_align(100, align) {
+            Ok(l) => l,
+            Err(_) => {
+                serial_println!("[ERROR] Invalid align layout ({})!", align);
+                qemu_exit(1);
+            }
+        };
+        // SAFETY: layout はサイズ 100 の有効なレイアウト。null チェックを直後に行う。
+        let ptr = black_box(unsafe { alloc(layout) });
+        if ptr.is_null() {
+            serial_println!("[ERROR] Failed to allocate 100 bytes with align {}!", align);
+            qemu_exit(1);
+        }
+        if (ptr as usize) % align != 0 {
+            serial_println!(
+                "[ERROR] Address {:#x} is not aligned to {}!",
+                ptr as usize,
+                align
+            );
+            qemu_exit(1);
+        }
+        // SAFETY: ptr は直前に 100 バイト確保した有効な書き込み可能領域。
+        unsafe {
+            ptr.write(0x5A);
+            if ptr.read() != 0x5A {
+                serial_println!("[ERROR] Aligned block readback mismatch!");
+                qemu_exit(1);
+            }
+            dealloc(ptr, layout);
+        }
+    }
+
+    // SAFETY: anchor は anchor_layout で確保した未解放のポインタ。
+    unsafe {
+        dealloc(anchor, anchor_layout);
+    }
+
+    if ALLOCATOR.free_bytes() != bytes_before || ALLOCATOR.block_count() != blocks_before {
+        serial_println!(
+            "[ERROR] Leak after aligned alloc/dealloc: bytes {} -> {}, blocks {} -> {}",
+            bytes_before,
+            ALLOCATOR.free_bytes(),
+            blocks_before,
+            ALLOCATOR.block_count()
+        );
+        qemu_exit(1);
+    }
+
+    // 2. サイズ 0 およびサイズ 1 バイトの境界テスト
+    for &size in &[0usize, 1] {
+        let layout = match Layout::from_size_align(size, 1) {
+            Ok(l) => l,
+            Err(_) => {
+                serial_println!("[ERROR] Invalid edge layout (size={})!", size);
+                qemu_exit(1);
+            }
+        };
+        // SAFETY: FreeList::size_align がサイズ 0 も MIN_BLOCK (16B) として扱うため安全。
+        let ptr = black_box(unsafe { alloc(layout) });
+        if ptr.is_null() {
+            serial_println!("[ERROR] Edge allocation (size={}) returned null!", size);
+            qemu_exit(1);
+        }
+        if size == 1 {
+            // SAFETY: ptr は 1 バイト以上確保された有効領域。
+            unsafe {
+                ptr.write(0x7F);
+                if ptr.read() != 0x7F {
+                    serial_println!("[ERROR] 1-byte block readback mismatch!");
+                    qemu_exit(1);
+                }
+            }
+        }
+        // SAFETY: ptr は同じ layout で alloc から返された未解放ポインタ。
+        unsafe {
+            dealloc(ptr, layout);
+        }
+        if ALLOCATOR.free_bytes() != bytes_before || ALLOCATOR.block_count() != blocks_before {
+            serial_println!(
+                "[ERROR] Heap not restored after size={} dealloc!",
+                size
+            );
+            qemu_exit(1);
+        }
+    }
+
+    // 3. ヒープ全体 (1 MiB) を超える要求は null を返すこと
+    let oversized_layout = match Layout::from_size_align(2 * 1024 * 1024, 16) {
+        Ok(l) => l,
+        Err(_) => {
+            serial_println!("[ERROR] Invalid oversized layout!");
+            qemu_exit(1);
+        }
+    };
+    // SAFETY: 枯渇時は null を返す仕様の検証。返却値は直後に null であることを確認する。
+    let oversized = black_box(unsafe { alloc(oversized_layout) });
+    if !oversized.is_null() {
+        serial_println!("[ERROR] Oversized 2 MiB allocation unexpectedly succeeded!");
+        qemu_exit(1);
+    }
+
+    if ALLOCATOR.free_bytes() != bytes_before || ALLOCATOR.block_count() != blocks_before {
+        serial_println!("[ERROR] Heap state changed after failed oversized allocation!");
+        qemu_exit(1);
+    }
+
+    serial_println!(
+        "[MM] Align & boundary checks passed (free={} bytes, blocks={})",
+        ALLOCATOR.free_bytes(),
+        ALLOCATOR.block_count()
+    );
+    serial_println!("[TEST] heap_align_ok");
+}
+
+/// ヒープ動的拡張のテスト (heap_grow_ok)
+fn test_heap_grow(initial_size: usize, max_size: usize) {
+    let size_before = ALLOCATOR.heap_size();
+    let free_before = ALLOCATOR.free_bytes();
+    if size_before != initial_size {
+        serial_println!(
+            "[ERROR] Unexpected initial heap_size: expected={}, got={}",
+            initial_size,
+            size_before
+        );
+        qemu_exit(1);
+    }
+
+    // 1. 初期 1 MiB を超える 1.5 MiB の Vec を確保し、動的に追加ページがマップされることを確認
+    const GROW_BYTES: usize = 1536 * 1024;
+    {
+        let mut big: Vec<u8> = vec![0x5Au8; GROW_BYTES];
+        big[0] = 0x11;
+        big[GROW_BYTES - 1] = 0x99;
+        black_box(&big);
+
+        if big[0] != 0x11 || big[GROW_BYTES / 2] != 0x5A || big[GROW_BYTES - 1] != 0x99 {
+            serial_println!("[ERROR] Grown heap memory contents mismatch!");
+            qemu_exit(1);
+        }
+    }
+
+    let size_after = ALLOCATOR.heap_size();
+    if size_after <= size_before {
+        serial_println!(
+            "[ERROR] Heap did not grow: before={}, after={}",
+            size_before,
+            size_after
+        );
+        qemu_exit(1);
+    }
+
+    let expected_free = free_before + (size_after - size_before);
+    let free_after = ALLOCATOR.free_bytes();
+    if free_after != expected_free {
+        serial_println!(
+            "[ERROR] Free bytes mismatch after grow/drop: expected={}, got={}",
+            expected_free,
+            free_after
+        );
+        qemu_exit(1);
+    }
+
+    // 2. 上限 (max_size) を超える要求は null を返すこと
+    let over_max_layout = match Layout::from_size_align(max_size + 4096, 16) {
+        Ok(l) => l,
+        Err(_) => {
+            serial_println!("[ERROR] Invalid over_max layout!");
+            qemu_exit(1);
+        }
+    };
+    // SAFETY: 上限超過時は null を返す仕様の検証。直後に null であることを確認する。
+    let over_max = black_box(unsafe { alloc(over_max_layout) });
+    if !over_max.is_null() {
+        serial_println!("[ERROR] Allocation exceeding max heap size unexpectedly succeeded!");
+        qemu_exit(1);
+    }
+
+    serial_println!(
+        "[MM] Heap grew: {} KiB -> {} KiB (free={} bytes, blocks={})",
+        size_before / 1024,
+        size_after / 1024,
+        free_after,
+        ALLOCATOR.block_count()
+    );
+    serial_println!("[TEST] heap_grow_ok");
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     SerialWriter::init();
@@ -334,6 +544,7 @@ pub extern "C" fn _start() -> ! {
     // 仮想アドレス空間に 1 MiB (256 ページ) のヒープ領域を動的にマッピング
     const HEAP_START: usize = 0xffff_a000_0000_0000;
     const HEAP_SIZE: usize = 1024 * 1024; // 1 MiB = 256 pages
+    const HEAP_MAX_SIZE: usize = 4 * 1024 * 1024; // 動的拡張の上限 4 MiB
     const HEAP_PAGES: usize = HEAP_SIZE / (PAGE_SIZE as usize);
 
     for i in 0..HEAP_PAGES {
@@ -425,6 +636,16 @@ pub extern "C" fn _start() -> ! {
 
     // 隣接ブロックの結合テスト
     test_heap_coalesce();
+
+    // アライメントと境界のテスト (固定 1 MiB 状態で 2 MiB 超過が null になることも検証)
+    test_heap_align();
+
+    // ヒープ動的拡張を有効化し、1 MiB を超える割り当てが成功することを検証
+    // SAFETY: HEAP_START + HEAP_SIZE .. HEAP_START + HEAP_MAX_SIZE はヒープ用の予約済み未マップ空間。
+    unsafe {
+        ALLOCATOR.enable_grow(mapper, frame_alloc, HEAP_START + HEAP_MAX_SIZE);
+    }
+    test_heap_grow(HEAP_SIZE, HEAP_MAX_SIZE);
 
     // Breakpoint 例外 (#BP) のテスト: int3 で例外を発生させ、ハンドラから復帰することを確認
     // SAFETY: int3 generates a software breakpoint exception handled by IDT vector 3.
@@ -538,51 +759,58 @@ pub extern "C" fn _start() -> ! {
     }
     serial_println!("[TEST] irq_safe_ok");
 
-    let test_frame = match frame_alloc.allocate_frame() {
-        Some(f) => f,
-        None => {
-            serial_println!("[ERROR] Failed to allocate test frame for paging!");
-            qemu_exit(1);
-        }
-    };
+    ALLOCATOR
+        .with_paging(|mapper, frame_alloc| {
+            let test_frame = match frame_alloc.allocate_frame() {
+                Some(f) => f,
+                None => {
+                    serial_println!("[ERROR] Failed to allocate test frame for paging!");
+                    qemu_exit(1);
+                }
+            };
 
-    let test_virt = VirtAddr(0xffff_9000_0000_0000);
-    // SAFETY: test_frame は未割当の独立した物理フレームであり、0xffff_9000_0000_0000 は
-    // 未使用の仮想アドレス領域であるため、マッピングを行っても既存のメモリ構造を破壊しない。
-    unsafe {
-        if let Err(err) = mapper.map_to(
-            test_virt,
-            test_frame.start_address(),
-            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
-            &mut frame_alloc,
-        ) {
-            serial_println!("[ERROR] Failed to map page: {}", err);
-            qemu_exit(1);
-        }
-    }
+            let test_virt = VirtAddr(0xffff_9000_0000_0000);
+            // SAFETY: test_frame は未割当の独立した物理フレームであり、0xffff_9000_0000_0000 は
+            // 未使用の仮想アドレス領域であるため、マッピングを行っても既存のメモリ構造を破壊しない。
+            unsafe {
+                if let Err(err) = mapper.map_to(
+                    test_virt,
+                    test_frame.start_address(),
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+                    frame_alloc,
+                ) {
+                    serial_println!("[ERROR] Failed to map page: {}", err);
+                    qemu_exit(1);
+                }
+            }
 
-    if mapper.translate_addr(test_virt) != Some(test_frame.start_address()) {
-        serial_println!("[ERROR] translate_addr mismatch!");
-        qemu_exit(1);
-    }
+            if mapper.translate_addr(test_virt) != Some(test_frame.start_address()) {
+                serial_println!("[ERROR] translate_addr mismatch!");
+                qemu_exit(1);
+            }
 
-    let ptr = test_virt.as_u64() as *mut u64;
-    const MAGIC: u64 = 0x1234_5678_9abc_def0;
-    // SAFETY: 仮想アドレス test_virt は直前に有効な物理フレームにマップされており、
-    // u64 アライメントを満たしているため volatile な読み書きが安全に行える。
-    unsafe {
-        core::ptr::write_volatile(ptr, MAGIC);
-        let read_val = core::ptr::read_volatile(ptr);
-        if read_val != MAGIC {
-            serial_println!(
-                "[ERROR] Paging test mismatch! Expected {:#x}, got {:#x}",
-                MAGIC,
-                read_val
-            );
+            let ptr = test_virt.as_u64() as *mut u64;
+            const MAGIC: u64 = 0x1234_5678_9abc_def0;
+            // SAFETY: 仮想アドレス test_virt は直前に有効な物理フレームにマップされており、
+            // u64 アライメントを満たしているため volatile な読み書きが安全に行える。
+            unsafe {
+                core::ptr::write_volatile(ptr, MAGIC);
+                let read_val = core::ptr::read_volatile(ptr);
+                if read_val != MAGIC {
+                    serial_println!(
+                        "[ERROR] Paging test mismatch! Expected {:#x}, got {:#x}",
+                        MAGIC,
+                        read_val
+                    );
+                    qemu_exit(1);
+                }
+            }
+            serial_println!("[TEST] paging_ok");
+        })
+        .unwrap_or_else(|| {
+            serial_println!("[ERROR] Paging context missing!");
             qemu_exit(1);
-        }
-    }
-    serial_println!("[TEST] paging_ok");
+        });
 
     // 情報ログ: 割り込み有効のままシステム全体が継続動作したことの確認
     serial_println!("[TIMER] total ticks at exit: {}", timer::ticks());
