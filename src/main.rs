@@ -15,11 +15,11 @@ use arch::x86_64::{interrupts, pic, pit, timer};
 use core::panic::PanicInfo;
 use limine_raw::{HhdmRequest, MemmapRequest};
 use mm::frame::{BumpFrameAllocator, FrameAllocator, PAGE_SIZE};
-use mm::heap::LockedBumpHeap;
+use mm::heap::LockedHeap;
 use mm::paging::{self, OffsetPageTable, PageTableFlags, VirtAddr};
 
 #[global_allocator]
-static ALLOCATOR: LockedBumpHeap = LockedBumpHeap::empty();
+static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 #[used]
 #[link_section = ".requests"]
@@ -151,6 +151,11 @@ pub extern "C" fn _start() -> ! {
     unsafe {
         ALLOCATOR.init(HEAP_START, HEAP_SIZE);
     }
+    serial_println!(
+        "[MM] Heap free: {} bytes in {} block(s)",
+        ALLOCATOR.free_bytes(),
+        ALLOCATOR.block_count()
+    );
 
     // Box の動作テスト
     let b = Box::new(0xdead_beef_cafe_babe_u64);
