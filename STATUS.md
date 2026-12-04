@@ -16,13 +16,16 @@
 - **GDT (`gdt.rs`):** Null (`0x00`), Kernel Code (`0x08`), Kernel Data (`0x10`), User Data (`0x18`), User Code (`0x20`), 16-byte TSS (`0x28`, `IST[0]` = 16 KiB Double Fault stack).
 - **IDT (`idt.rs`):** 256 entries via assembly trampoline. Handles `#BP` (vec 3, resumes), `#DF` (vec 8, `IST=1`, halts), `#PF` (vec 14, prints `CR2`, halts), and IRQ0 timer (vec 32).
 - **PIC / PIT / Timer (`pic.rs`, `pit.rs`, `timer.rs`, `interrupts.rs`):** Dual 8259 PIC remapped (`0x20` / `0x28`), PIT ch0 at 100 Hz, `hlt`-based `sleep_ms`, and `without_interrupts` interrupt-safe guard.
-- **I/O (`port.rs`, `serial.rs`, `qemu.rs`):** Port I/O primitives, COM1 serial output, and QEMU `isa-debug-exit`.
+- **I/O & PCI (`port.rs`, `pci.rs`, `serial.rs`, `qemu.rs`):** 8/32-bit port I/O (`inb`/`outb`/`inl`/`outl`), PCI Configuration Mechanism #1 (`0xCF8`/`0xCFC`) protected by `without_interrupts`, COM1 serial output, and QEMU `isa-debug-exit`.
 
 ## Memory Management (`src/mm/`)
 - **Frame Allocator (`frame.rs`):** `BumpFrameAllocator` consuming Limine `USABLE` memory map entries.
 - **Paging (`paging.rs`):** `OffsetPageTable` managing 4-level page tables via `CR3` + `hhdm_offset`.
 - **Free List (`free_list.rs`):** Intrusive address-ordered `FreeList` with first-fit allocation, front/back splitting (`MIN_BLOCK` = 16 B), and bidirectional coalescing on `deallocate`.
 - **Heap (`heap.rs`):** `LockedHeap` (`GlobalAlloc`, `without_interrupts` + `AtomicBool` spinlock) backed by `FreeList`, with single-lock dynamic heap expansion (`OffsetPageTable` + `BumpFrameAllocator`) up to 4 MiB.
+
+## Device Drivers (`src/drivers/`)
+- **PCI (`pci.rs`, zero `unsafe`):** Recursive bus enumeration across multi-function devices and Type 1 PCI-to-PCI bridges (`enumerate_all`), vendor/class decoding (`vendor_name`, `class_name`), BAR0..BAR5 decoding & sizing (`read_bars` for I/O, MMIO32, MMIO64), and Command helpers (`enable_memory_space`, `enable_bus_master`).
 
 ## Passed Serial Tests (`./test.sh` order)
 1. `[TEST] memmap_ok` — Limine HHDM & memory map parsing + physical frame allocation.
@@ -38,7 +41,10 @@
 11. `[TEST] sleep_ok` — `hlt`-based `sleep_ms(50)` tick accuracy and IF restoration.
 12. `[TEST] irq_safe_ok` — Heap allocation under enabled interrupts & `without_interrupts` IF preservation.
 13. `[TEST] paging_ok` — `OffsetPageTable::map_to` & volatile read/write verification.
-14. `KERNEL_BOOT_OK` — Clean QEMU exit via `isa-debug-exit`.
+14. `[TEST] pci_scan_ok` — Recursive PCI bus & multi-function enumeration on QEMU `q35` (6 devices).
+15. `[TEST] pci_decode_ok` — Vendor & class/subclass/prog-if human-readable decoding.
+16. `[TEST] pci_bar_ok` — BAR0..BAR5 address & size probing (including SATA AHCI MMIO BAR).
+17. `KERNEL_BOOT_OK` — Clean QEMU exit via `isa-debug-exit`.
 
 ## Next Milestone
-- Keyboard / PS/2 IRQ1 input OR cooperative/preemptive kernel task switching & scheduler.
+- SATA AHCI / VirtIO-Blk / e1000 device driver using PCI BARs OR PS/2 keyboard IRQ1 & task scheduler.

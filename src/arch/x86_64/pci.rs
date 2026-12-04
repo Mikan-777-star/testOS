@@ -3,9 +3,6 @@
 //! 単一コア前提で `without_interrupts` により `CONFIG_ADDRESS` 書込から
 //! `CONFIG_DATA` アクセスまでをアトミックに保護する。
 
-// TODO(P2): P2 で drivers/pci.rs から使用開始後に削除
-#![allow(dead_code)]
-
 use crate::arch::x86_64::interrupts::without_interrupts;
 use crate::arch::x86_64::port::{inl, outl};
 
