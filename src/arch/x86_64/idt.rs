@@ -2,6 +2,7 @@
 
 use core::arch::{asm, global_asm};
 use super::gdt::KERNEL_CODE_SELECTOR;
+use super::{pic, timer};
 
 /// An entry in the 64-bit Interrupt Descriptor Table (16 bytes).
 #[derive(Copy, Clone)]
@@ -119,6 +120,19 @@ fn dump_stack_frame(frame: &InterruptStackFrame) {
     crate::serial_println!("R15: {:#018x}", frame.r15);
 }
 
+/// Reports an exception/IRQ without a handler, dumps registers and terminates QEMU.
+fn unhandled(frame: &InterruptStackFrame) -> ! {
+    crate::serial_println!(
+        "[EXCEPTION] Unhandled Exception: vector {:#04x} ({}), error_code: {:#018x}, RIP: {:#018x}",
+        frame.vector,
+        frame.vector,
+        frame.error_code,
+        frame.rip
+    );
+    dump_stack_frame(frame);
+    crate::qemu_exit(1);
+}
+
 // ---------------------------------------------------------------------------
 // Rust Common Exception Dispatcher
 // ---------------------------------------------------------------------------
@@ -157,18 +171,28 @@ pub extern "C" fn exception_handler(frame: &InterruptStackFrame) {
             crate::qemu_exit(1);
         }
 
-        // Other exceptions (0..31 and undefined)
-        _ => {
-            crate::serial_println!(
-                "[EXCEPTION] Unhandled Exception: vector {:#04x} ({}), error_code: {:#018x}, RIP: {:#018x}",
-                frame.vector,
-                frame.vector,
-                frame.error_code,
-                frame.rip
-            );
-            dump_stack_frame(frame);
-            crate::qemu_exit(1);
+        // Vector 32: IRQ0 (PIT timer). No serial output here: it is slow and would lose ticks.
+        32 => {
+            timer::on_tick();
+            pic::send_eoi(0);
         }
+
+        // Vector 39: IRQ7 (master). Spurious interrupts are ignored without EOI.
+        39 => {
+            if !pic::handle_spurious(7) {
+                unhandled(frame);
+            }
+        }
+
+        // Vector 47: IRQ15 (slave). Spurious interrupts only need EOI on the master.
+        47 => {
+            if !pic::handle_spurious(15) {
+                unhandled(frame);
+            }
+        }
+
+        // Other exceptions (0..31), IRQs without a handler and undefined vectors
+        _ => unhandled(frame),
     }
 }
 
@@ -389,6 +413,33 @@ isr_31:
     push 31
     jmp interrupt_common
 
+// Hardware IRQ stubs (PIC-remapped vectors 32..47).
+// IRQs never push an error code, so a dummy 0 is pushed to keep the frame layout uniform.
+.macro irq_stub vec
+.global irq_\vec
+irq_\vec:
+    push 0
+    push \vec
+    jmp interrupt_common
+.endm
+
+irq_stub 32
+irq_stub 33
+irq_stub 34
+irq_stub 35
+irq_stub 36
+irq_stub 37
+irq_stub 38
+irq_stub 39
+irq_stub 40
+irq_stub 41
+irq_stub 42
+irq_stub 43
+irq_stub 44
+irq_stub 45
+irq_stub 46
+irq_stub 47
+
 // Default stub for unexpected interrupt vectors
 .global isr_default
 isr_default:
@@ -476,11 +527,31 @@ isr_stub_table:
     .quad isr_29
     .quad isr_30
     .quad isr_31
+
+.global irq_stub_table
+irq_stub_table:
+    .quad irq_32
+    .quad irq_33
+    .quad irq_34
+    .quad irq_35
+    .quad irq_36
+    .quad irq_37
+    .quad irq_38
+    .quad irq_39
+    .quad irq_40
+    .quad irq_41
+    .quad irq_42
+    .quad irq_43
+    .quad irq_44
+    .quad irq_45
+    .quad irq_46
+    .quad irq_47
 "#
 );
 
 extern "C" {
     static isr_stub_table: [usize; 32];
+    static irq_stub_table: [usize; 16];
     fn isr_default();
 }
 
@@ -493,11 +564,12 @@ static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 /// - Handlers for exception vectors 0..31 from `isr_stub_table`.
 /// - Vector 3 (#BP) with DPL = 3 for breakpoint trap from user and kernel space.
 /// - Vector 8 (#DF) with `ist = 1` pointing to the dedicated Double Fault stack in TSS.
-/// - Vectors 32..255 with `isr_default`.
+/// - Handlers for hardware IRQ vectors 32..47 from `irq_stub_table`.
+/// - Vectors 48..255 with `isr_default`.
 /// - Loads IDTR via `lidt`.
 pub fn init() {
     // SAFETY: Single-threaded boot phase with exclusive access to static IDT.
-    // All ISR handlers and stubs are valid code addresses defined in the kernel image.
+    // All ISR/IRQ handlers and stubs are valid code addresses defined in the kernel image.
     // Vector 8 points to IST1 which is backed by the 16 KiB Double Fault stack in GDT/TSS.
     unsafe {
         for i in 0..32 {
@@ -507,8 +579,12 @@ pub fn init() {
             IDT.entries[i].set_handler(handler, dpl, ist);
         }
 
+        for i in 0..16 {
+            IDT.entries[32 + i].set_handler(irq_stub_table[i], 0, 0);
+        }
+
         let default_handler = isr_default as *const () as usize;
-        for i in 32..256 {
+        for i in 48..256 {
             IDT.entries[i].set_handler(default_handler, 0, 0);
         }
 

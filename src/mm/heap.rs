@@ -1,10 +1,12 @@
 //! 単一コア向けのスピンロック付きバンプアロケータ
 //!
 //! 外部クレートに依存せず、`AtomicBool` による最小限のスピンロックと `UnsafeCell` を用いて
-//! `core::alloc::GlobalAlloc` を実装する。
+//! `core::alloc::GlobalAlloc` を実装する。ロック保持中は割り込みを無効化し、
+//! 割り込みハンドラからのアロケーションによるデッドロックを防ぐ。
 
 #![allow(dead_code)]
 
+use crate::arch::x86_64::interrupts::without_interrupts;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr;
@@ -98,8 +100,8 @@ pub struct LockedBumpHeap {
     inner: UnsafeCell<BumpHeap>,
 }
 
-// SAFETY: 単一コア環境において `AtomicBool` による排他スピンロックで保護されているため、
-// 複数コンテキストからの共有および転送は安全。
+// SAFETY: 単一コア環境において、割り込み無効化と `AtomicBool` による排他スピンロックで
+// 保護されているため、複数コンテキストからの共有および転送は安全。
 unsafe impl Sync for LockedBumpHeap {}
 // SAFETY: 内部データは排他的に保護されており、所有権の転送は安全。
 unsafe impl Send for LockedBumpHeap {}
@@ -119,6 +121,8 @@ impl LockedBumpHeap {
     }
 
     /// スピンロックを獲得し、内部のヒープ状態への RAII ガードを取得
+    ///
+    /// 呼び出し元は割り込みを無効化した状態で呼ぶこと（`without_interrupts` 内）。
     fn lock(&self) -> LockedBumpHeapGuard<'_, BumpHeap> {
         while self.locked.swap(true, Ordering::Acquire) {
             core::hint::spin_loop();
@@ -135,11 +139,14 @@ impl LockedBumpHeap {
     /// 呼び出し元は、`heap_start` から `heap_size` バイトのメモリ領域が有効であり、
     /// 排他的に使用可能であることを保証しなければならない。
     pub unsafe fn init(&self, heap_start: usize, heap_size: usize) {
-        let mut heap = self.lock();
-        // SAFETY: スピンロックにより排他アクセスが保証されており、呼び出し元がヒープ領域の有効性を保証している。
-        unsafe {
-            heap.init(heap_start, heap_size);
-        }
+        without_interrupts(|| {
+            let mut heap = self.lock();
+            // SAFETY: 割り込み無効化とスピンロックにより排他アクセスが保証されており、
+            // 呼び出し元がヒープ領域の有効性を保証している。
+            unsafe {
+                heap.init(heap_start, heap_size);
+            }
+        });
     }
 }
 
@@ -172,15 +179,19 @@ impl<'a, T> Drop for LockedBumpHeapGuard<'a, T> {
 }
 
 // SAFETY: `LockedBumpHeap` は `GlobalAlloc` の仕様に従い、アラインメントに適合したメモリを割り当て、
-// スピンロックにより排他アクセスを保証する。
+// 割り込み無効化とスピンロックにより排他アクセスを保証する。
 unsafe impl GlobalAlloc for LockedBumpHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let mut heap = self.lock();
-        heap.alloc(layout)
+        without_interrupts(|| {
+            let mut heap = self.lock();
+            heap.alloc(layout)
+        })
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let mut heap = self.lock();
-        heap.dealloc(ptr, layout);
+        without_interrupts(|| {
+            let mut heap = self.lock();
+            heap.dealloc(ptr, layout);
+        })
     }
 }

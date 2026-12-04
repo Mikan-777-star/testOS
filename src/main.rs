@@ -9,8 +9,9 @@ mod mm;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::arch::asm;
-use core::fmt::{self, Write};
+use arch::x86_64::qemu::qemu_exit;
+use arch::x86_64::serial::SerialWriter;
+use arch::x86_64::{interrupts, pic, pit, timer};
 use core::panic::PanicInfo;
 use limine_raw::{HhdmRequest, MemmapRequest};
 use mm::frame::{BumpFrameAllocator, FrameAllocator, PAGE_SIZE};
@@ -43,75 +44,12 @@ static _START_MARKER: [u64; 4] = [
 #[link_section = ".requests_end_marker"]
 static _END_MARKER: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
 
-#[inline]
-unsafe fn outb(port: u16, val: u8) {
-    asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
-}
-
-#[inline]
-unsafe fn inb(port: u16) -> u8 {
-    let val: u8;
-    asm!("in al, dx", out("al") val, in("dx") port, options(nomem, nostack, preserves_flags));
-    val
-}
-
-pub struct SerialWriter;
-
-impl SerialWriter {
-    pub fn init() {
-        // SAFETY: COM1 (0x3F8) の標準 UART レジスタ初期化
-        unsafe {
-            outb(0x3F8 + 1, 0x00);
-            outb(0x3F8 + 3, 0x80);
-            outb(0x3F8 + 0, 0x03);
-            outb(0x3F8 + 1, 0x00);
-            outb(0x3F8 + 3, 0x03);
-            outb(0x3F8 + 2, 0xC7);
-        }
-    }
-
-    pub fn write_byte(b: u8) {
-        // SAFETY: COM1 送信バッファ空き確認後の 1 バイト送信
-        unsafe {
-            while (inb(0x3F8 + 5) & 0x20) == 0 {}
-            outb(0x3F8, b);
-        }
-    }
-}
-
-impl Write for SerialWriter {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for b in s.bytes() {
-            if b == b'\n' {
-                Self::write_byte(b'\r');
-            }
-            Self::write_byte(b);
-        }
-        Ok(())
-    }
-}
-
-#[macro_export]
-macro_rules! serial_println {
-    () => {
-        $crate::serial_println!("");
-    };
-    ($($arg:tt)*) => {{
-        use core::fmt::Write;
-        let _ = writeln!($crate::SerialWriter, $($arg)*);
-    }};
-}
-
-pub fn qemu_exit(code: u8) -> ! {
-    // SAFETY: QEMU isa-debug-exit I/O ポート (0xF4) への終了コード書き込み
-    unsafe {
-        outb(0xF4, code);
-    }
-    loop {
-        // SAFETY: CPU 停止命令
-        unsafe { asm!("hlt"); }
-    }
-}
+/// timer_ok テストで待機する tick 数 (100 Hz で約 50 ms)
+const TIMER_TEST_TICKS: u64 = 5;
+/// タイマー故障時に無限ハングしないための待機ループ上限
+const TIMER_TEST_MAX_SPINS: u64 = 500_000_000;
+/// sleep_ok テストで眠る時間 (ms)。100 Hz なら 5 tick 以上進むはず
+const SLEEP_TEST_MS: u64 = 50;
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
@@ -127,7 +65,6 @@ pub extern "C" fn _start() -> ! {
         serial_println!("[ERROR] Limine base revision not supported!");
         qemu_exit(1);
     }
-    
 
     let hhdm_offset = match HHDM_REQUEST.response() {
         Some(res) => res.offset,
@@ -263,6 +200,111 @@ pub extern "C" fn _start() -> ! {
     }
     serial_println!("[TEST] idt_ok");
 
+    // PIC のテスト: リマップ後に全 IRQ がマスクされていること、set_mask が IMR に反映されることを確認
+    pic::init();
+    if pic::read_masks() != (0xFF, 0xFF) {
+        let (m, s) = pic::read_masks();
+        serial_println!("[ERROR] PIC masks after init: master={:#04x} slave={:#04x}", m, s);
+        qemu_exit(1);
+    }
+
+    // IRQ0 (master) を unmask → bit0 がクリアされる
+    pic::set_mask(0, false);
+    if pic::read_masks() != (0xFE, 0xFF) {
+        serial_println!("[ERROR] PIC unmask IRQ0 failed!");
+        qemu_exit(1);
+    }
+    pic::set_mask(0, true);
+
+    // IRQ8 (slave) を unmask → slave bit0 と master のカスケード (IRQ2) がクリアされる
+    pic::set_mask(8, false);
+    if pic::read_masks() != (0xFB, 0xFE) {
+        serial_println!("[ERROR] PIC unmask IRQ8 failed!");
+        qemu_exit(1);
+    }
+    pic::set_mask(8, true);
+    pic::set_mask(2, true);
+
+    if pic::read_masks() != (0xFF, 0xFF) {
+        serial_println!("[ERROR] PIC masks not restored!");
+        qemu_exit(1);
+    }
+    serial_println!("[TEST] pic_ok");
+
+    // PIT ch0 を TICK_HZ で設定し、IRQ0 を unmask して割り込みを有効化する。
+    // 順序: PIT 設定 → IRQ0 unmask → sti (ハンドラ・EOI は IDT 側で実装済み)
+    pit::init(pit::TICK_HZ);
+    pic::set_mask(0, false);
+    interrupts::enable();
+    serial_println!("[TIMER] PIT at {} Hz, IRQ0 unmasked, interrupts enabled", pit::TICK_HZ);
+
+    // タイマーのテスト: tick が実際に進むことを確認する。
+    // 割り込みが一切来ない故障時に無限ハングしないよう、待機ループには上限を設ける。
+    let start_ticks = timer::ticks();
+    let mut spins: u64 = 0;
+    while timer::ticks().wrapping_sub(start_ticks) < TIMER_TEST_TICKS {
+        if spins >= TIMER_TEST_MAX_SPINS {
+            serial_println!(
+                "[ERROR] Timer did not advance: start={}, now={}, expected +{} ticks",
+                start_ticks,
+                timer::ticks(),
+                TIMER_TEST_TICKS
+            );
+            qemu_exit(1);
+        }
+        spins += 1;
+        core::hint::spin_loop();
+    }
+    serial_println!(
+        "[TIMER] ticks advanced: {} -> {} ({} spins)",
+        start_ticks,
+        timer::ticks(),
+        spins
+    );
+    serial_println!("[TEST] timer_ok");
+
+    // sleep_ms のテスト: hlt ベースの待機で、要求時間分の tick が経過していること、
+    // および待機後も割り込みが有効なままであることを確認する。
+    let sleep_start = timer::ticks();
+    timer::sleep_ms(SLEEP_TEST_MS);
+    let slept_ticks = timer::ticks().wrapping_sub(sleep_start);
+    let min_ticks = SLEEP_TEST_MS * (pit::TICK_HZ as u64) / 1000;
+    serial_println!(
+        "[TIMER] sleep_ms({}) took {} ticks (min {})",
+        SLEEP_TEST_MS,
+        slept_ticks,
+        min_ticks
+    );
+    if slept_ticks < min_ticks {
+        serial_println!("[ERROR] sleep_ms returned too early!");
+        qemu_exit(1);
+    }
+    if !interrupts::are_enabled() {
+        serial_println!("[ERROR] Interrupts not restored after sleep_ms!");
+        qemu_exit(1);
+    }
+    serial_println!("[TEST] sleep_ok");
+
+    // 割り込み安全性のテスト: 割り込み有効下でのヒープ操作後も IF が保たれ、
+    // without_interrupts 内では IF が 0 になり、抜けると元に戻ることを確認する。
+    {
+        let boxed = Box::new(42u32);
+        if *boxed != 42 || !interrupts::are_enabled() {
+            serial_println!("[ERROR] Heap operation changed the interrupt state!");
+            qemu_exit(1);
+        }
+    }
+    let inside = interrupts::without_interrupts(interrupts::are_enabled);
+    if inside || !interrupts::are_enabled() {
+        serial_println!(
+            "[ERROR] without_interrupts misbehaved: inside={}, after={}",
+            inside,
+            interrupts::are_enabled()
+        );
+        qemu_exit(1);
+    }
+    serial_println!("[TEST] irq_safe_ok");
+
     let test_frame = match frame_alloc.allocate_frame() {
         Some(f) => f,
         None => {
@@ -308,6 +350,9 @@ pub extern "C" fn _start() -> ! {
         }
     }
     serial_println!("[TEST] paging_ok");
+
+    // 情報ログ: 割り込み有効のままシステム全体が継続動作したことの確認
+    serial_println!("[TIMER] total ticks at exit: {}", timer::ticks());
 
     serial_println!("KERNEL_BOOT_OK");
     qemu_exit(0);

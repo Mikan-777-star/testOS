@@ -7,7 +7,15 @@
 [MM] Initializing heap at virt 0xffffa00000000000 (size 1024 KiB, 256 pages)
 [TEST] heap_ok
 [TEST] heap_1mib_ok
-[EXCEPTION] Breakpoint at RIP: 0xffffffff80002173
+[EXCEPTION] Breakpoint at RIP: 0xffffffff80000dcd
 [TEST] idt_ok
+[TEST] pic_ok
+[TIMER] PIT at 100 Hz, IRQ0 unmasked, interrupts enabled
+[TIMER] ticks advanced: 0 -> 5 (198369 spins)
+[TEST] timer_ok
+[TIMER] sleep_ms(50) took 5 ticks (min 5)
+[TEST] sleep_ok
+[TEST] irq_safe_ok
 [TEST] paging_ok
+[TIMER] total ticks at exit: 10
 KERNEL_BOOT_OK
