@@ -4,8 +4,10 @@
 [MM] Usable physical memory: 254 MiB
 [MM] Allocated frames: 0x53000, 0x54000
 [TEST] memmap_ok
-[MM] Initializing heap at virt 0xffff800000055000 (phys 0x55000, size 64 KiB)
+[MM] Initializing heap at virt 0xffffa00000000000 (size 1024 KiB, 256 pages)
 [TEST] heap_ok
-[EXCEPTION] Breakpoint at RIP: 0xffffffff8000154d
+[TEST] heap_1mib_ok
+[EXCEPTION] Breakpoint at RIP: 0xffffffff80002173
 [TEST] idt_ok
+[TEST] paging_ok
 KERNEL_BOOT_OK

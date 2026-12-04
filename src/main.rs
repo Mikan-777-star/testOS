@@ -15,6 +15,7 @@ use core::panic::PanicInfo;
 use limine_raw::{HhdmRequest, MemmapRequest};
 use mm::frame::{BumpFrameAllocator, FrameAllocator, PAGE_SIZE};
 use mm::heap::LockedBumpHeap;
+use mm::paging::{self, OffsetPageTable, PageTableFlags, VirtAddr};
 
 #[global_allocator]
 static ALLOCATOR: LockedBumpHeap = LockedBumpHeap::empty();
@@ -166,37 +167,52 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // ヒープ領域として 16 フレーム (64 KiB) を物理メモリから確保
-    const HEAP_FRAMES: usize = 16;
-    let first_heap_frame = match frame_alloc.allocate_frame() {
-        Some(f) => f,
-        None => {
-            serial_println!("[ERROR] Failed to allocate first heap frame!");
-            qemu_exit(1);
-        }
-    };
-    for _ in 1..HEAP_FRAMES {
-        if frame_alloc.allocate_frame().is_none() {
-            serial_println!("[ERROR] Failed to allocate subsequent heap frame!");
-            qemu_exit(1);
+    // SAFETY: hhdm_offset は Limine ブートローダから提供された有効な物理メモリオフセットであり、
+    // ここで唯一のアクティブな Level 4 ページテーブルへの可変参照を取得して OffsetPageTable を構築する。
+    let l4_table = unsafe { paging::active_level_4_table(hhdm_offset) };
+    let mut mapper = unsafe { OffsetPageTable::new(l4_table, hhdm_offset) };
+
+    // 仮想アドレス空間に 1 MiB (256 ページ) のヒープ領域を動的にマッピング
+    const HEAP_START: usize = 0xffff_a000_0000_0000;
+    const HEAP_SIZE: usize = 1024 * 1024; // 1 MiB = 256 pages
+    const HEAP_PAGES: usize = HEAP_SIZE / (PAGE_SIZE as usize);
+
+    for i in 0..HEAP_PAGES {
+        let page_virt = VirtAddr((HEAP_START + i * (PAGE_SIZE as usize)) as u64);
+        let frame = match frame_alloc.allocate_frame() {
+            Some(f) => f,
+            None => {
+                serial_println!("[ERROR] Failed to allocate physical frame for heap page {}", i);
+                qemu_exit(1);
+            }
+        };
+
+        // SAFETY: page_virt は予約されたヒープ仮想アドレス空間内にあり、frame はフレームアロケータから
+        // 切り出された未使用の物理フレームであるため、排他的にマッピングして問題ない。
+        unsafe {
+            if let Err(err) = mapper.map_to(
+                page_virt,
+                frame.start_address(),
+                PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+                &mut frame_alloc,
+            ) {
+                serial_println!("[ERROR] Failed to map heap page {}: {}", i, err);
+                qemu_exit(1);
+            }
         }
     }
 
-    let heap_phys = first_heap_frame.start_address().as_u64();
-    let heap_virt = (heap_phys + hhdm_offset) as usize;
-    let heap_size = HEAP_FRAMES * (PAGE_SIZE as usize);
-
     serial_println!(
-        "[MM] Initializing heap at virt {:#x} (phys {:#x}, size {} KiB)",
-        heap_virt,
-        heap_phys,
-        heap_size / 1024
+        "[MM] Initializing heap at virt {:#x} (size {} KiB, {} pages)",
+        HEAP_START,
+        HEAP_SIZE / 1024,
+        HEAP_PAGES
     );
 
-    // SAFETY: frame_alloc から確保した 16 フレーム (64 KiB) の物理領域であり、
-    // HHDM によって仮想アドレス空間に一対一で有効にマップされているため、排他的なヒープとして健全に初期化可能。
+    // SAFETY: HEAP_START から HEAP_SIZE (1 MiB, 256ページ) は直前に有効な物理フレームに
+    // PRESENT | WRITABLE でマップされており、排他的なヒープメモリとして健全に初期化可能。
     unsafe {
-        ALLOCATOR.init(heap_virt, heap_size);
+        ALLOCATOR.init(HEAP_START, HEAP_SIZE);
     }
 
     // Box の動作テスト
@@ -223,12 +239,75 @@ pub extern "C" fn _start() -> ! {
 
     serial_println!("[TEST] heap_ok");
 
+    // 1 MiB 拡張ヒープの動作テスト (10,000 要素の Vec<u64> 確保: 80 KiB 以上を消費し旧 64 KiB 制限を超える)
+    let mut large_vec: Vec<u64> = Vec::new();
+    for i in 0..10_000u64 {
+        large_vec.push(i * 3);
+    }
+    if large_vec.len() != 10_000 {
+        serial_println!("[ERROR] Large Vec length mismatch!");
+        qemu_exit(1);
+    }
+    for (i, &val) in large_vec.iter().enumerate() {
+        if val != (i as u64) * 3 {
+            serial_println!("[ERROR] Large Vec value mismatch at index {}", i);
+            qemu_exit(1);
+        }
+    }
+    serial_println!("[TEST] heap_1mib_ok");
+
     // Breakpoint 例外 (#BP) のテスト: int3 で例外を発生させ、ハンドラから復帰することを確認
     // SAFETY: int3 generates a software breakpoint exception handled by IDT vector 3.
     unsafe {
         core::arch::asm!("int3");
     }
     serial_println!("[TEST] idt_ok");
+
+    let test_frame = match frame_alloc.allocate_frame() {
+        Some(f) => f,
+        None => {
+            serial_println!("[ERROR] Failed to allocate test frame for paging!");
+            qemu_exit(1);
+        }
+    };
+
+    let test_virt = VirtAddr(0xffff_9000_0000_0000);
+    // SAFETY: test_frame は未割当の独立した物理フレームであり、0xffff_9000_0000_0000 は
+    // 未使用の仮想アドレス領域であるため、マッピングを行っても既存のメモリ構造を破壊しない。
+    unsafe {
+        if let Err(err) = mapper.map_to(
+            test_virt,
+            test_frame.start_address(),
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+            &mut frame_alloc,
+        ) {
+            serial_println!("[ERROR] Failed to map page: {}", err);
+            qemu_exit(1);
+        }
+    }
+
+    if mapper.translate_addr(test_virt) != Some(test_frame.start_address()) {
+        serial_println!("[ERROR] translate_addr mismatch!");
+        qemu_exit(1);
+    }
+
+    let ptr = test_virt.as_u64() as *mut u64;
+    const MAGIC: u64 = 0x1234_5678_9abc_def0;
+    // SAFETY: 仮想アドレス test_virt は直前に有効な物理フレームにマップされており、
+    // u64 アライメントを満たしているため volatile な読み書きが安全に行える。
+    unsafe {
+        core::ptr::write_volatile(ptr, MAGIC);
+        let read_val = core::ptr::read_volatile(ptr);
+        if read_val != MAGIC {
+            serial_println!(
+                "[ERROR] Paging test mismatch! Expected {:#x}, got {:#x}",
+                MAGIC,
+                read_val
+            );
+            qemu_exit(1);
+        }
+    }
+    serial_println!("[TEST] paging_ok");
 
     serial_println!("KERNEL_BOOT_OK");
     qemu_exit(0);
