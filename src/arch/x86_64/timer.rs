@@ -18,17 +18,23 @@ pub fn ticks() -> u64 {
 
 /// Sleeps for at least `ms` milliseconds (rounded up to whole ticks, minimum 1 tick).
 ///
-/// Requires the PIT and IRQ0 to be running. Interrupts are re-enabled while halting and the
-/// previous interrupt state is restored on return.
+/// When other ready tasks exist in the scheduler, yields cooperatively so they can run;
+/// otherwise halts the CPU with `sti; hlt` until the next tick.
 pub fn sleep_ms(ms: u64) {
     let wait_ticks = ms.saturating_mul(pit::TICK_HZ as u64).div_ceil(1000).max(1);
     let target = ticks().saturating_add(wait_ticks);
 
     let was_enabled = interrupts::save_and_disable();
     while ticks() < target {
-        // Interrupts are disabled here, so the check above cannot race with `hlt`.
-        interrupts::enable_and_hlt();
-        interrupts::disable();
+        if crate::task::scheduler::has_ready_tasks() {
+            interrupts::restore(true);
+            crate::task::scheduler::yield_now();
+            interrupts::disable();
+        } else {
+            // Interrupts are disabled here, so the check above cannot race with `hlt`.
+            interrupts::enable_and_hlt();
+            interrupts::disable();
+        }
     }
     interrupts::restore(was_enabled);
 }

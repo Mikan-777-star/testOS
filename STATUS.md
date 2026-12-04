@@ -4,6 +4,7 @@
 - **Target:** `x86_64-unknown-none` (`no_std`, zero external crates).
 - **Verify:** `./test.sh` (runs inside `rust-os-builder` Docker; requires exit code `0`, `✅ TEST PASSED`, and zero compiler warnings).
 - **Safety:** Isolate `unsafe` inside `src/arch/` and `src/mm/` with `// SAFETY:` comments.
+- **Test Isolation:** `src/main.rs` is frozen; all feature tests live under `src/tests/` (`mod.rs`, `heap.rs`, `arch.rs`, `pci.rs`, `task.rs`).
 
 ## Virtual Memory Map
 - `0x0000_0000_0000_0000 ..` : Unmapped (guard against null pointer dereference).
@@ -12,11 +13,12 @@
 - `0xffff_a000_0000_0000 .. +1 MiB` (growable up to `+4 MiB`) : Kernel Heap (`HEAP_START`, initial 256 mapped 4 KiB frames, dynamically expanded on demand).
 - `0xffff_ffff_8000_0000 ..` : Kernel `.text`, `.rodata`, `.data` (including `.requests`), `.bss`.
 
-## CPU, Interrupts & Timer (`src/arch/x86_64/`)
+## CPU, Interrupts & Context Switch (`src/arch/x86_64/`)
 - **GDT (`gdt.rs`):** Null (`0x00`), Kernel Code (`0x08`), Kernel Data (`0x10`), User Data (`0x18`), User Code (`0x20`), 16-byte TSS (`0x28`, `IST[0]` = 16 KiB Double Fault stack).
-- **IDT (`idt.rs`):** 256 entries via assembly trampoline. Handles `#BP` (vec 3, resumes), `#DF` (vec 8, `IST=1`, halts), `#PF` (vec 14, prints `CR2`, halts), and IRQ0 timer (vec 32).
-- **PIC / PIT / Timer (`pic.rs`, `pit.rs`, `timer.rs`, `interrupts.rs`):** Dual 8259 PIC remapped (`0x20` / `0x28`), PIT ch0 at 100 Hz, `hlt`-based `sleep_ms`, and `without_interrupts` interrupt-safe guard.
-- **I/O & PCI (`port.rs`, `pci.rs`, `serial.rs`, `qemu.rs`):** 8/32-bit port I/O (`inb`/`outb`/`inl`/`outl`), PCI Configuration Mechanism #1 (`0xCF8`/`0xCFC`) protected by `without_interrupts`, COM1 serial output, and QEMU `isa-debug-exit`.
+- **IDT (`idt.rs`):** 256 entries via assembly trampoline. Handles `#BP` (vec 3, resumes), `#DF` (vec 8, `IST=1`, halts), `#PF` (vec 14, prints `CR2`, halts), and IRQ0 timer (vec 32, sends EOI then triggers `scheduler::on_timer_tick()`).
+- **Context Switch (`context.rs`):** `CpuContext` (System V AMD64 callee-saved registers + `rsp`), `switch_context` via `global_asm!`, and `task_trampoline` (enables `IF` via `sti`, runs entry, then calls `exit_current`).
+- **PIC / PIT / Timer (`pic.rs`, `pit.rs`, `timer.rs`, `interrupts.rs`):** Dual 8259 PIC remapped (`0x20` / `0x28`), PIT ch0 at 100 Hz, cooperative/hlt `sleep_ms`, and `without_interrupts` interrupt-safe guard.
+- **I/O & PCI (`port.rs`, `pci.rs`, `serial.rs`, `qemu.rs`):** 8/32-bit port I/O, PCI Configuration Mechanism #1 (`0xCF8`/`0xCFC`), COM1 serial output, and QEMU `isa-debug-exit`.
 
 ## Memory Management (`src/mm/`)
 - **Frame Allocator (`frame.rs`):** `BumpFrameAllocator` consuming Limine `USABLE` memory map entries.
@@ -24,8 +26,9 @@
 - **Free List (`free_list.rs`):** Intrusive address-ordered `FreeList` with first-fit allocation, front/back splitting (`MIN_BLOCK` = 16 B), and bidirectional coalescing on `deallocate`.
 - **Heap (`heap.rs`):** `LockedHeap` (`GlobalAlloc`, `without_interrupts` + `AtomicBool` spinlock) backed by `FreeList`, with single-lock dynamic heap expansion (`OffsetPageTable` + `BumpFrameAllocator`) up to 4 MiB.
 
-## Device Drivers (`src/drivers/`)
-- **PCI (`pci.rs`, zero `unsafe`):** Recursive bus enumeration across multi-function devices and Type 1 PCI-to-PCI bridges (`enumerate_all`), vendor/class decoding (`vendor_name`, `class_name`), BAR0..BAR5 decoding & sizing (`read_bars` for I/O, MMIO32, MMIO64), and Command helpers (`enable_memory_space`, `enable_bus_master`).
+## Device Drivers & Multitasking (`src/drivers/`, `src/task/`)
+- **PCI (`drivers/pci.rs`, zero `unsafe`):** Recursive bus enumeration (`enumerate_all`), vendor/class decoding, BAR0..BAR5 decoding & sizing (`read_bars`), and Command helpers (`enable_memory_space`, `enable_bus_master`).
+- **Tasks & Scheduler (`task/mod.rs`, `task/scheduler.rs`):** 16 KiB heap-allocated kernel stacks (`Box<Task>`), cooperative `yield_now()`, preemptive round-robin via PIT IRQ0 (`on_timer_tick()`), and automatic stack reclamation (`exit_current` + `reap_finished`).
 
 ## Passed Serial Tests (`./test.sh` order)
 1. `[TEST] memmap_ok` — Limine HHDM & memory map parsing + physical frame allocation.
@@ -44,7 +47,10 @@
 14. `[TEST] pci_scan_ok` — Recursive PCI bus & multi-function enumeration on QEMU `q35` (6 devices).
 15. `[TEST] pci_decode_ok` — Vendor & class/subclass/prog-if human-readable decoding.
 16. `[TEST] pci_bar_ok` — BAR0..BAR5 address & size probing (including SATA AHCI MMIO BAR).
-17. `KERNEL_BOOT_OK` — Clean QEMU exit via `isa-debug-exit`.
+17. `[TEST] task_yield_ok` — Cooperative round-robin `yield_now()` between 2 worker tasks.
+18. `[TEST] task_exit_ok` — Task exit trampoline and zero-leak 16 KiB stack reclamation (12 tasks).
+19. `[TEST] task_preempt_ok` — Preemptive round-robin switching driven solely by PIT IRQ0.
+20. `KERNEL_BOOT_OK` — Clean QEMU exit via `isa-debug-exit`.
 
 ## Next Milestone
-- SATA AHCI / VirtIO-Blk / e1000 device driver using PCI BARs OR PS/2 keyboard IRQ1 & task scheduler.
+- Synchronization primitives (`Mutex<T>` with wait queue) OR VirtIO-Blk / SATA AHCI / PS/2 keyboard driver.

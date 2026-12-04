@@ -171,10 +171,11 @@ pub extern "C" fn exception_handler(frame: &InterruptStackFrame) {
             crate::qemu_exit(1);
         }
 
-        // Vector 32: IRQ0 (PIT timer). No serial output here: it is slow and would lose ticks.
+        // Vector 32: IRQ0 (PIT timer). Send EOI before preemptive task switch so ticks continue.
         32 => {
             timer::on_tick();
             pic::send_eoi(0);
+            crate::task::scheduler::on_timer_tick();
         }
 
         // Vector 39: IRQ7 (master). Spurious interrupts are ignored without EOI.
