@@ -1,0 +1,7 @@
+
+[BOOT] Seiji All-Rust Kernel starting...
+[MM] HHDM offset: 0xffff800000000000
+[MM] Usable physical memory: 254 MiB
+[MM] Allocated frames: 0x53000, 0x54000
+[TEST] memmap_ok
+KERNEL_BOOT_OK

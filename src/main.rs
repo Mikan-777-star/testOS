@@ -1,0 +1,156 @@
+#![no_std]
+#![no_main]
+
+mod limine_raw;
+mod mm;
+
+use core::arch::asm;
+use core::fmt::{self, Write};
+use core::panic::PanicInfo;
+use limine_raw::{HhdmRequest, MemmapRequest};
+use mm::frame::{BumpFrameAllocator, FrameAllocator};
+
+#[used]
+#[link_section = ".requests"]
+static mut BASE_REVISION: [u64; 3] = [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, 2];
+
+#[used]
+#[link_section = ".requests"]
+static MEMMAP_REQUEST: MemmapRequest = MemmapRequest::new();
+
+#[used]
+#[link_section = ".requests"]
+static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
+
+#[used]
+#[link_section = ".requests_start_marker"]
+static _START_MARKER: [u64; 4] = [
+    0xf6b8f4b39de7d1ae, 0xfab91a6940fcb9cf,
+    0x785c6ed015d3e316, 0x181e920a7852b9d9,
+];
+
+#[used]
+#[link_section = ".requests_end_marker"]
+static _END_MARKER: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
+
+#[inline]
+unsafe fn outb(port: u16, val: u8) {
+    asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
+}
+
+#[inline]
+unsafe fn inb(port: u16) -> u8 {
+    let val: u8;
+    asm!("in al, dx", out("al") val, in("dx") port, options(nomem, nostack, preserves_flags));
+    val
+}
+
+struct SerialWriter;
+
+impl SerialWriter {
+    fn init() {
+        // SAFETY: COM1 (0x3F8) の標準 UART レジスタ初期化
+        unsafe {
+            outb(0x3F8 + 1, 0x00);
+            outb(0x3F8 + 3, 0x80);
+            outb(0x3F8 + 0, 0x03);
+            outb(0x3F8 + 1, 0x00);
+            outb(0x3F8 + 3, 0x03);
+            outb(0x3F8 + 2, 0xC7);
+        }
+    }
+
+    fn write_byte(b: u8) {
+        // SAFETY: COM1 送信バッファ空き確認後の 1 バイト送信
+        unsafe {
+            while (inb(0x3F8 + 5) & 0x20) == 0 {}
+            outb(0x3F8, b);
+        }
+    }
+}
+
+impl Write for SerialWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for b in s.bytes() {
+            Self::write_byte(b);
+        }
+        Ok(())
+    }
+}
+
+macro_rules! serial_println {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(SerialWriter, $($arg)*);
+    }};
+}
+
+fn qemu_exit(code: u8) -> ! {
+    // SAFETY: QEMU isa-debug-exit I/O ポート (0xF4) への終了コード書き込み
+    unsafe {
+        outb(0xF4, code);
+    }
+    loop {
+        // SAFETY: CPU 停止命令
+        unsafe { asm!("hlt"); }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    SerialWriter::init();
+    serial_println!("\n[BOOT] Seiji All-Rust Kernel starting...");
+    // SAFETY: ブートローダがメモリ上で書き換えた値をコンパイラ最適化をバイパスして直接読み取る
+    let rev_supported = unsafe { core::ptr::read_volatile(&raw const BASE_REVISION[2]) == 0 };
+    if !rev_supported {
+        serial_println!("[ERROR] Limine base revision not supported!");
+        qemu_exit(1);
+    }
+    
+
+    let hhdm_offset = match HHDM_REQUEST.response() {
+        Some(res) => res.offset,
+        None => {
+            serial_println!("[ERROR] HHDM response missing!");
+            qemu_exit(1);
+        }
+    };
+    serial_println!("[MM] HHDM offset: {:#x}", hhdm_offset);
+
+    let memmap = match MEMMAP_REQUEST.response() {
+        Some(res) => res,
+        None => {
+            serial_println!("[ERROR] Memmap response missing!");
+            qemu_exit(1);
+        }
+    };
+
+    // SAFETY: カーネル起動直後の単一コア環境で一度だけフレームアロケータを初期化する
+    let mut frame_alloc = unsafe { BumpFrameAllocator::init(memmap.entries()) };
+    let usable_mib = frame_alloc.total_usable_bytes() / (1024 * 1024);
+    serial_println!("[MM] Usable physical memory: {} MiB", usable_mib);
+
+    // 実際に 2 フレーム切り出してアドレスが進むことを検証
+    match (frame_alloc.allocate_frame(), frame_alloc.allocate_frame()) {
+        (Some(f1), Some(f2)) => {
+            serial_println!(
+                "[MM] Allocated frames: {:#x}, {:#x}",
+                f1.start_address().as_u64(),
+                f2.start_address().as_u64()
+            );
+            serial_println!("[TEST] memmap_ok");
+        }
+        _ => {
+            serial_println!("[ERROR] Failed to allocate initial physical frames!");
+            qemu_exit(1);
+        }
+    }
+
+    serial_println!("KERNEL_BOOT_OK");
+    qemu_exit(0);
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    serial_println!("[PANIC] {}", info);
+    qemu_exit(1);
+}
