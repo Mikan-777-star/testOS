@@ -1,14 +1,22 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod limine_raw;
 mod mm;
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::arch::asm;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 use limine_raw::{HhdmRequest, MemmapRequest};
-use mm::frame::{BumpFrameAllocator, FrameAllocator};
+use mm::frame::{BumpFrameAllocator, FrameAllocator, PAGE_SIZE};
+use mm::heap::LockedBumpHeap;
+
+#[global_allocator]
+static ALLOCATOR: LockedBumpHeap = LockedBumpHeap::empty();
 
 #[used]
 #[link_section = ".requests"]
@@ -144,6 +152,63 @@ pub extern "C" fn _start() -> ! {
             qemu_exit(1);
         }
     }
+
+    // ヒープ領域として 16 フレーム (64 KiB) を物理メモリから確保
+    const HEAP_FRAMES: usize = 16;
+    let first_heap_frame = match frame_alloc.allocate_frame() {
+        Some(f) => f,
+        None => {
+            serial_println!("[ERROR] Failed to allocate first heap frame!");
+            qemu_exit(1);
+        }
+    };
+    for _ in 1..HEAP_FRAMES {
+        if frame_alloc.allocate_frame().is_none() {
+            serial_println!("[ERROR] Failed to allocate subsequent heap frame!");
+            qemu_exit(1);
+        }
+    }
+
+    let heap_phys = first_heap_frame.start_address().as_u64();
+    let heap_virt = (heap_phys + hhdm_offset) as usize;
+    let heap_size = HEAP_FRAMES * (PAGE_SIZE as usize);
+
+    serial_println!(
+        "[MM] Initializing heap at virt {:#x} (phys {:#x}, size {} KiB)",
+        heap_virt,
+        heap_phys,
+        heap_size / 1024
+    );
+
+    // SAFETY: frame_alloc から確保した 16 フレーム (64 KiB) の物理領域であり、
+    // HHDM によって仮想アドレス空間に一対一で有効にマップされているため、排他的なヒープとして健全に初期化可能。
+    unsafe {
+        ALLOCATOR.init(heap_virt, heap_size);
+    }
+
+    // Box の動作テスト
+    let b = Box::new(0xdead_beef_cafe_babe_u64);
+    if *b != 0xdead_beef_cafe_babe_u64 {
+        serial_println!("[ERROR] Box value mismatch!");
+        qemu_exit(1);
+    }
+
+    // Vec の動作テスト
+    let mut v = Vec::new();
+    for i in 0..10 {
+        v.push(i);
+    }
+    if v.len() != 10 || v[9] != 9 {
+        serial_println!("[ERROR] Vec length or element mismatch!");
+        qemu_exit(1);
+    }
+    let sum: i32 = v.iter().sum();
+    if sum != 45 {
+        serial_println!("[ERROR] Vec sum mismatch!");
+        qemu_exit(1);
+    }
+
+    serial_println!("[TEST] heap_ok");
 
     serial_println!("KERNEL_BOOT_OK");
     qemu_exit(0);

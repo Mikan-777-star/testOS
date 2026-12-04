@@ -4,4 +4,6 @@
 [MM] Usable physical memory: 254 MiB
 [MM] Allocated frames: 0x53000, 0x54000
 [TEST] memmap_ok
+[MM] Initializing heap at virt 0xffff800000055000 (phys 0x55000, size 64 KiB)
+[TEST] heap_ok
 KERNEL_BOOT_OK
