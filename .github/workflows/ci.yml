@@ -1,0 +1,91 @@
+name: Kernel CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly and rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install QEMU and ISO build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            xorriso \
+            mtools \
+            git \
+            ca-certificates
+
+      - name: Build kernel binary
+        run: cargo build --release
+
+      - name: Build Limine bootable ISO
+        run: |
+          rm -rf target/iso_root target/limine
+          git clone --depth=1 --branch=v8.x-binary https://github.com/limine-bootloader/limine.git target/limine
+          mkdir -p target/iso_root/boot/limine target/iso_root/EFI/BOOT
+          cp target/x86_64-unknown-none/release/seiji-rust-kernel target/iso_root/boot/kernel.elf
+          cp limine.conf target/iso_root/boot/limine/
+          cp target/limine/limine-bios.sys target/limine/limine-bios-cd.bin target/limine/limine-uefi-cd.bin target/iso_root/boot/limine/
+          cp target/limine/BOOTX64.EFI target/iso_root/EFI/BOOT/
+          xorriso -as mkisofs -b boot/limine/limine-bios-cd.bin \
+            -no-emul-boot -boot-load-size 4 -boot-info-table \
+            --efi-boot boot/limine/limine-uefi-cd.bin \
+            -efi-boot-part --efi-boot-image --protective-msdos-label \
+            target/iso_root -o target/seiji-os.iso
+          ./target/limine/limine bios-install target/seiji-os.iso
+
+      - name: Run kernel in QEMU and verify serial output
+        run: |
+          set +e
+          timeout 15s qemu-system-x86_64 \
+            -M q35 \
+            -m 256M \
+            -cdrom target/seiji-os.iso \
+            -serial file:target/serial.log \
+            -display none \
+            -no-reboot \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04
+          EXIT_CODE=$?
+          set -e
+
+          echo "=== QEMU Exit Code: $EXIT_CODE ==="
+          echo "=== Serial Output ==="
+          cat target/serial.log || true
+          echo "====================="
+
+          if grep -q "KERNEL_BOOT_OK" target/serial.log; then
+            echo "✅ CI PASSED: KERNEL_BOOT_OK detected."
+            exit 0
+          else
+            echo "❌ CI FAILED: KERNEL_BOOT_OK not found."
+            exit 1
+          fi
